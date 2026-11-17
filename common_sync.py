@@ -1503,6 +1503,10 @@ def sync_stock_buffers_custom(mongo_db, pg_conn, default_cron_query):
     try:
         pg_cursor.execute('SELECT id FROM "organizations";')
         valid_org_ids = {row[0] for row in pg_cursor.fetchall()}
+        # Audit columns exist on UAT only (sql/stock_buffers_audit_columns.sql).
+        pg_columns = _get_columns_schema(pg_cursor, "stock_buffers")
+        has_audit = {"created_at", "updated_at", "updated_by"} <= pg_columns.keys()
+        numeric_limits = _get_numeric_limits(pg_cursor, "stock_buffers")
 
         user_org_map = {}
         for user in mongo_db["usermanagements"].find({}, {"OrganizationId": 1, "organizationId": 1}):
@@ -1532,11 +1536,17 @@ def sync_stock_buffers_custom(mongo_db, pg_conn, default_cron_query):
                 "id": str(doc.get("_id")),
                 "organization_id": org_id,
                 "created_by": created_by,
-                "buffer_goal_gms": clean_and_serialize(doc.get("bufferGoal"), 'numeric'),
-                "balance_when_set_gms": clean_and_serialize(doc.get("balanceWhenSet"), 'numeric'),
+                "buffer_goal_gms": clean_and_serialize(
+                    doc.get("bufferGoal"), 'numeric', numeric_limits.get("buffer_goal_gms", 1e12)),
+                "balance_when_set_gms": clean_and_serialize(
+                    doc.get("balanceWhenSet"), 'numeric', numeric_limits.get("balance_when_set_gms", 1e12)),
                 "buffer_date": clean_and_serialize(doc.get("date")),
                 "sync_at": datetime.now(timezone.utc),
             }
+            if has_audit:
+                row_data["created_at"] = clean_and_serialize(doc.get("createdAt"))
+                row_data["updated_at"] = clean_and_serialize(doc.get("updatedAt"))
+                row_data["updated_by"] = to_str_id(doc.get("updatedBy"))
             all_rows.append(row_data)
 
         if not all_rows:
@@ -1546,6 +1556,9 @@ def sync_stock_buffers_custom(mongo_db, pg_conn, default_cron_query):
         managed_columns = list(all_rows[0].keys())
         columns_str = ", ".join([f'"{c}"' for c in managed_columns])
         update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at", "sync_at")])
+        if has_audit:
+            # Keep the original created_at on edits; fill it if the row was synced before it existed.
+            update_str += ', "created_at" = COALESCE("stock_buffers"."created_at", EXCLUDED."created_at")'
         sql = f'INSERT INTO "stock_buffers" ({columns_str}) VALUES %s ON CONFLICT (id) DO UPDATE SET {update_str};'
         batch = [tuple(r.get(c) for c in managed_columns) for r in all_rows]
         execute_values(pg_cursor, sql, batch, page_size=BATCH_SIZE)
