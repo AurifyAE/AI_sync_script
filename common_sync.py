@@ -2452,10 +2452,11 @@ def refresh_postgres_reports(pg_conn):
     failed = False
     try:
         with pg_conn.cursor() as cursor:
-            logger.info("Truncating snapshot tables...")
-            cursor.execute('TRUNCATE TABLE "ai_stock_ledger" RESTART IDENTITY;')
-            cursor.execute('TRUNCATE TABLE "ai_user_permissions" RESTART IDENTITY;')
-            pg_conn.commit()
+            # No TRUNCATE here: refresh_ai_tables() deletes and rebuilds
+            # ai_stock_ledger / ai_user_permissions in one transaction, so
+            # readers keep the old rows until commit (a committed TRUNCATE left
+            # them empty mid-refresh, and the chatbot fails open on missing
+            # ai_user_permissions rows).
             for fn in refresh_functions:
                 try:
                     logger.info("Executing: SELECT %s;", fn)
