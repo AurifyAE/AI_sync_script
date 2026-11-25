@@ -14,6 +14,7 @@ from psycopg2.extras import execute_values
 from dotenv import load_dotenv
 
 import sync_monitor
+from delete_reconciliation import VOUCHER_KEY_COLUMNS, reconcile_changed_vouchers
 
 _log_handler = logging.StreamHandler(sys.stdout)
 logging.basicConfig(
@@ -55,6 +56,7 @@ PG_PASSWORD = None
 # Fallback window only (no saved last-success yet); see sync_monitor.py.
 SYNC_WINDOW_MINUTES = 30
 BATCH_SIZE          = 500
+CHANGED_VOUCHER_KEYS = {}   # {table: {(branch_id, voucher_no)}} synced this run
 LOCK_STALE_SECONDS  = 3600
 EXCLUDE_TABLES      = []
 
@@ -397,7 +399,7 @@ def with_balance_updates(query: dict) -> dict:
 
 def _upsert_batch(pg_cursor, table_name, columns_list, rows):
     columns_str = ", ".join([f'"{c}"' for c in columns_list])
-    update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in columns_list if c not in ("id", "created_at", "sync_at")])
+    update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in columns_list if c not in ("id", "created_at")])
     sql = f'INSERT INTO "{table_name}" ({columns_str}) VALUES %s ON CONFLICT (id) DO UPDATE SET {update_str};'
     execute_values(pg_cursor, sql, rows, page_size=BATCH_SIZE)
 
@@ -410,6 +412,9 @@ NESTED_ARRAY_SYNC_CONFIG = {
         # wrong and the same currency id can repeat in Mongo. The code is taken
         # from currency_masters (the ERP resolves it the same way).
         "conflict_target": "source_key",
+        # The ERP re-creates cashBalance[] entries with new _ids, so rows whose
+        # source_key is gone from the array are deleted.
+        "replace_children": True,
         "currency_code_from_master": True,
         "include_balance_updates": True,
         "mappings": {
@@ -653,6 +658,18 @@ def sync_all_nested_arrays_generic(mongo_db, pg_conn, default_cron_query):
                         f'DELETE FROM "{pg_table}" WHERE "{fk_column}" = %s AND NOT (id = ANY(%s));',
                         (parent_id, keep_ids)
                     )
+                elif config.get("replace_children") and "source_key" in schema:
+                    # Entries removed from the Mongo array (or re-created with a new _id)
+                    # would otherwise stay in PG next to the current ones.
+                    items = nested_array if isinstance(nested_array, list) else []
+                    keep_keys = [
+                        to_str_id(item.get("_id") if isinstance(item, dict) else None) or f"{parent_id}_{idx}"
+                        for idx, item in enumerate(items)
+                    ]
+                    pg_cursor.execute(
+                        f'DELETE FROM "{pg_table}" WHERE "{fk_column}" = %s AND NOT (source_key = ANY(%s));',
+                        (parent_id, keep_keys)
+                    )
 
                 if not nested_array or not isinstance(nested_array, list):
                     continue
@@ -692,7 +709,7 @@ def sync_all_nested_arrays_generic(mongo_db, pg_conn, default_cron_query):
                     values = tuple(row_data[c] for c in columns)
                     
                     columns_str = ", ".join([f'"{c}"' for c in columns])
-                    update_cols = [c for c in columns if c not in conflict_cols and c not in ("created_at", "sync_at")]
+                    update_cols = [c for c in columns if c not in conflict_cols and c != "created_at"]
                     
                     if update_cols:
                         update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in update_cols])
@@ -879,7 +896,7 @@ def sync_organizations_custom(mongo_db, pg_conn, default_cron_query):
 
         managed_columns = list(all_rows[0].keys())
         columns_str = ", ".join([f'"{c}"' for c in managed_columns])
-        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at", "sync_at")])
+        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at")])
         
         sql = f'INSERT INTO "organizations" ({columns_str}) VALUES %s ON CONFLICT (id) DO UPDATE SET {update_str};'
         batch = [tuple(r.get(c) for c in managed_columns) for r in all_rows]
@@ -1197,11 +1214,18 @@ def sync_collection(
             logger.info(f"  [{pg_table_name}] No new/updated records in this window.")
             return
 
+        # Edited vouchers get new ledger rows; remember them so run_migration can
+        # drop the replaced rows this run (initial run: nothing stale to drop).
+        key_col = VOUCHER_KEY_COLUMNS.get(pg_table_name)
+        if key_col and not INITIAL_RUN:
+            CHANGED_VOUCHER_KEYS.setdefault(pg_table_name, set()).update(
+                (r.get("branch_id"), r.get(key_col)) for r in all_docs if r.get(key_col))
+
         columns_list = [c for c in pg_columns_schema.keys() if any(c in doc for doc in all_docs)]
         columns_str = ", ".join([f'"{c}"' for c in columns_list])
         
         if not id_is_int:
-            update_cols = [f'"{c}" = EXCLUDED."{c}"' for c in columns_list if c not in ("id", "created_at", "sync_at")]
+            update_cols = [f'"{c}" = EXCLUDED."{c}"' for c in columns_list if c not in ("id", "created_at")]
             # Keep an existing created_at, but fill it on rows that were inserted without one.
             if "created_at" in columns_list:
                 update_cols.append(f'"created_at" = COALESCE("{pg_table_name}"."created_at", EXCLUDED."created_at")')
@@ -1280,7 +1304,7 @@ def sync_branches_custom(mongo_db, pg_conn, default_cron_query):
         pg_columns_schema = _get_columns_schema(pg_cursor, "branches")
         managed_columns = [c for c in all_rows[0].keys() if c in pg_columns_schema]
         columns_str = ", ".join([f'"{c}"' for c in managed_columns])
-        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at", "sync_at")])
+        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at")])
         sql = f'INSERT INTO "branches" ({columns_str}) VALUES %s ON CONFLICT (id) DO UPDATE SET {update_str};'
         batch = [tuple(r.get(c) for c in managed_columns) for r in all_rows]
         execute_values(pg_cursor, sql, batch, page_size=BATCH_SIZE)
@@ -1330,7 +1354,7 @@ def sync_divisions_custom(mongo_db, pg_conn, default_cron_query):
         pg_columns_schema = _get_columns_schema(pg_cursor, "divisions")
         managed_columns = [c for c in all_rows[0].keys() if c in pg_columns_schema]
         columns_str = ", ".join([f'"{c}"' for c in managed_columns])
-        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at", "sync_at")])
+        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at")])
         sql = f'INSERT INTO "divisions" ({columns_str}) VALUES %s ON CONFLICT (id) DO UPDATE SET {update_str};'
         batch = [tuple(r.get(c) for c in managed_columns) for r in all_rows]
         execute_values(pg_cursor, sql, batch, page_size=BATCH_SIZE)
@@ -1382,7 +1406,7 @@ def sync_deal_strategies_custom(mongo_db, pg_conn, default_cron_query):
 
         managed_columns = list(all_rows[0].keys())
         columns_str = ", ".join([f'"{c}"' for c in managed_columns])
-        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at", "sync_at")])
+        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at")])
         sql = f'INSERT INTO "deal_strategies" ({columns_str}) VALUES %s ON CONFLICT (id) DO UPDATE SET {update_str};'
         batch = [tuple(r.get(c) for c in managed_columns) for r in all_rows]
         execute_values(pg_cursor, sql, batch, page_size=BATCH_SIZE)
@@ -1483,7 +1507,7 @@ def sync_deal_orders_custom(mongo_db, pg_conn, default_cron_query, branch_to_org
         managed_columns = list(all_rows[0].keys())
         columns_str = ", ".join([f'"{c}"' for c in managed_columns])
         
-        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at", "sync_at")])
+        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at")])
         
         sql = f'INSERT INTO "deal_orders" ({columns_str}) VALUES %s ON CONFLICT (id) DO UPDATE SET {update_str};'
         batch = [tuple(r.get(c) for c in managed_columns) for r in all_rows]
@@ -1555,7 +1579,7 @@ def sync_stock_buffers_custom(mongo_db, pg_conn, default_cron_query):
 
         managed_columns = list(all_rows[0].keys())
         columns_str = ", ".join([f'"{c}"' for c in managed_columns])
-        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at", "sync_at")])
+        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at")])
         if has_audit:
             # Keep the original created_at on edits; fill it if the row was synced before it existed.
             update_str += ', "created_at" = COALESCE("stock_buffers"."created_at", EXCLUDED."created_at")'
@@ -1692,7 +1716,7 @@ def sync_accounts_custom(mongo_db, pg_conn, default_cron_query):
 
         managed_columns = list(all_rows[0].keys())
         columns_str = ", ".join([f'"{c}"' for c in managed_columns])
-        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at", "sync_at")])
+        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "created_at")])
         sql = f'INSERT INTO "accounts" ({columns_str}) VALUES %s ON CONFLICT (id) DO UPDATE SET {update_str};'
         
         batch = [tuple(r.get(c) for c in managed_columns) for r in all_rows]
@@ -1788,7 +1812,7 @@ def sync_company_accounts_custom(mongo_db, pg_conn, default_cron_query):
 
         managed_columns = list(all_rows[0].keys())
         columns_str = ", ".join([f'"{c}"' for c in managed_columns])
-        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id", "sync_at")])
+        update_str = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in managed_columns if c not in ("id",)])
         sql = f'INSERT INTO "{table_name}" ({columns_str}) VALUES %s ON CONFLICT (id) DO UPDATE SET {update_str};'
         
         batch = [tuple(r.get(c) for c in managed_columns) for r in all_rows]
@@ -2113,7 +2137,7 @@ def sync_metal_transaction_items(mongo_db, pg_conn, default_cron_query, initial_
             update_str = ", ".join([
                 f'"{column}" = EXCLUDED."{column}"'
                 for column in managed_columns
-                if column not in ("id", "sync_at", "transaction_id")
+                if column not in ("id", "transaction_id")
             ])
             sql = (
                 f'INSERT INTO "metal_transaction_items" ({columns_str}) VALUES %s '
@@ -2494,6 +2518,7 @@ def run_migration(name, mongo_uri, mongo_db_name, pg_host, pg_port, pg_database,
 
     _CURRENT_INSTANCE = name
     INITIAL_RUN = initial_run
+    CHANGED_VOUCHER_KEYS.clear()
     MONGO_URI, MONGO_DB = mongo_uri, mongo_db_name
     PG_HOST, PG_PORT, PG_DATABASE, PG_USER, PG_PASSWORD = pg_host, pg_port, pg_database, pg_user, pg_password
     window_minutes = sync_window_minutes if sync_window_minutes is not None else SYNC_WINDOW_MINUTES
@@ -2573,6 +2598,15 @@ def run_migration(name, mongo_uri, mongo_db_name, pg_host, pg_port, pg_database,
         sync_organizations_custom(mongo_db, pg_conn, default_cron_query)
         sync_stock_adjustments_custom(mongo_db, pg_conn, default_cron_query, branch_to_org, org_to_branch)
         sync_metal_transaction_items(mongo_db, pg_conn, default_cron_query, INITIAL_RUN, f"{name}:")
+
+        logger.info("-" * 60)
+        logger.info("Removing replaced ledger rows of edited vouchers...")
+        try:
+            reconcile_changed_vouchers(mongo_db, pg_conn, mongo_collections_map,
+                                       CHANGED_VOUCHER_KEYS, "   ", sync_name=name)
+        except Exception as e:
+            pg_conn.rollback()
+            logger.error(f"   Edited-voucher cleanup FAILED (nightly run will catch up): {e}")
 
         logger.info("-" * 60)
         logger.info("Executing mandatory PostgreSQL refresh functions...")

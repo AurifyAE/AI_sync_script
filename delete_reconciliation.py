@@ -17,6 +17,8 @@ Apply briefly blocks PostgreSQL writes to the affected tables. Mongo reads
 and PostgreSQL writes are not atomic across databases: do not run during
 Mongo collection replacement/restore or reuse of deleted IDs. Analytics are
 rebuilt with --refresh, or by the fetching runner's next refresh.
+The fetching runner also calls reconcile_changed_vouchers every run, so edited
+vouchers' replaced registries/transactions rows go away without waiting for night.
 """
 
 import argparse
@@ -244,6 +246,53 @@ def reconcile_deleted_records(mongo_db, pg_conn, mongo_collections_map,
             if len(ids) < batch_size:
                 break
     logger.info("%sReconciliation complete: %d parent rows deleted", log_prefix, total_deleted)
+    return total_deleted
+
+
+# Ledger tables the ERP rebuilds on voucher edit: old rows are hard-deleted and
+# replaced by new ids under the same branch + voucher number.
+VOUCHER_KEY_COLUMNS = {"registries": "reference", "transactions": "voucher_no"}
+
+
+def reconcile_changed_vouchers(mongo_db, pg_conn, mongo_collections_map, changed_keys,
+                               log_prefix="", sync_name="default"):
+    """Frequent-sync companion to the nightly scan: for vouchers whose ledger
+    rows were just synced, drop that voucher's PG rows that no longer exist in
+    Mongo (the pre-edit set), so an edit is not counted twice until night.
+
+    changed_keys: {table: {(branch_id, voucher_no), ...}}. Only rows confirmed
+    missing in Mongo (checked twice) are archived and deleted. Caller holds the
+    pipeline lock, so this never overlaps the nightly reconciliation.
+    """
+    if pg_conn.get_transaction_status() != psycopg2.extensions.TRANSACTION_STATUS_IDLE:
+        raise ValueError("Voucher reconciliation requires an idle PostgreSQL connection")
+    total_deleted = 0
+    for table, keys in changed_keys.items():
+        key_col = VOUCHER_KEY_COLUMNS.get(table)
+        collection_name = _source_collection(table, mongo_collections_map)
+        if not keys or not key_col or not collection_name:
+            continue
+        collection = mongo_db[collection_name].with_options(read_preference=ReadPreference.PRIMARY)
+        with pg_conn:
+            with pg_conn.cursor() as cursor:
+                cursor.execute("SET LOCAL statement_timeout = '60s'")
+                cursor.execute(sql.SQL("SELECT id, branch_id, {} FROM {} WHERE {} = ANY(%s)").format(
+                    sql.Identifier(key_col), _relation(table), sql.Identifier(key_col)),
+                    (sorted({ref for _, ref in keys}),))
+                ids = [row[0] for row in cursor.fetchall() if (row[1], row[2]) in keys]
+                missing = []
+                for i in range(0, len(ids), 500):
+                    missing += _missing_ids(collection, ids[i:i + 500])
+                if missing:
+                    missing = _missing_ids(collection, missing)
+                deleted = 0
+                if missing:
+                    _check_dependencies(cursor, table, [])
+                    _ensure_archive_table(cursor)
+                    deleted = _archive_and_delete(cursor, table, [], missing, sync_name)
+                logger.info("%s[%s] Edited vouchers=%d rows checked=%d stale deleted=%d sample=%s",
+                            log_prefix, table, len(keys), len(ids), deleted, missing[:10])
+                total_deleted += deleted
     return total_deleted
 
 
