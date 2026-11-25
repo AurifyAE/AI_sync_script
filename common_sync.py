@@ -14,6 +14,7 @@ from psycopg2.extras import execute_values
 from dotenv import load_dotenv
 
 import sync_monitor
+from delete_reconciliation import VOUCHER_KEY_COLUMNS, reconcile_changed_vouchers
 
 _log_handler = logging.StreamHandler(sys.stdout)
 logging.basicConfig(
@@ -55,6 +56,7 @@ PG_PASSWORD = None
 # Fallback window only (no saved last-success yet); see sync_monitor.py.
 SYNC_WINDOW_MINUTES = 30
 BATCH_SIZE          = 500
+CHANGED_VOUCHER_KEYS = {}   # {table: {(branch_id, voucher_no)}} synced this run
 LOCK_STALE_SECONDS  = 3600
 EXCLUDE_TABLES      = []
 
@@ -1211,6 +1213,13 @@ def sync_collection(
         if not all_docs:
             logger.info(f"  [{pg_table_name}] No new/updated records in this window.")
             return
+
+        # Edited vouchers get new ledger rows; remember them so run_migration can
+        # drop the replaced rows this run (initial run: nothing stale to drop).
+        key_col = VOUCHER_KEY_COLUMNS.get(pg_table_name)
+        if key_col and not INITIAL_RUN:
+            CHANGED_VOUCHER_KEYS.setdefault(pg_table_name, set()).update(
+                (r.get("branch_id"), r.get(key_col)) for r in all_docs if r.get(key_col))
 
         columns_list = [c for c in pg_columns_schema.keys() if any(c in doc for doc in all_docs)]
         columns_str = ", ".join([f'"{c}"' for c in columns_list])
@@ -2509,6 +2518,7 @@ def run_migration(name, mongo_uri, mongo_db_name, pg_host, pg_port, pg_database,
 
     _CURRENT_INSTANCE = name
     INITIAL_RUN = initial_run
+    CHANGED_VOUCHER_KEYS.clear()
     MONGO_URI, MONGO_DB = mongo_uri, mongo_db_name
     PG_HOST, PG_PORT, PG_DATABASE, PG_USER, PG_PASSWORD = pg_host, pg_port, pg_database, pg_user, pg_password
     window_minutes = sync_window_minutes if sync_window_minutes is not None else SYNC_WINDOW_MINUTES
@@ -2588,6 +2598,15 @@ def run_migration(name, mongo_uri, mongo_db_name, pg_host, pg_port, pg_database,
         sync_organizations_custom(mongo_db, pg_conn, default_cron_query)
         sync_stock_adjustments_custom(mongo_db, pg_conn, default_cron_query, branch_to_org, org_to_branch)
         sync_metal_transaction_items(mongo_db, pg_conn, default_cron_query, INITIAL_RUN, f"{name}:")
+
+        logger.info("-" * 60)
+        logger.info("Removing replaced ledger rows of edited vouchers...")
+        try:
+            reconcile_changed_vouchers(mongo_db, pg_conn, mongo_collections_map,
+                                       CHANGED_VOUCHER_KEYS, "   ", sync_name=name)
+        except Exception as e:
+            pg_conn.rollback()
+            logger.error(f"   Edited-voucher cleanup FAILED (nightly run will catch up): {e}")
 
         logger.info("-" * 60)
         logger.info("Executing mandatory PostgreSQL refresh functions...")
