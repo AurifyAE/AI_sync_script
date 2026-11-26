@@ -80,6 +80,10 @@ ORG_LEVEL_TABLES = {"voucher_masters"}
 
 
 FIELD_NAME_OVERRIDES = {
+    # moduletrees.root holds the parent module id (NULL for top-level modules).
+    "module_trees": {
+        "root": "root_module_id"
+    },
     "registries": {
         "party": "party_id",
         "partyId": "party_id",
@@ -1294,6 +1298,8 @@ def sync_branches_custom(mongo_db, pg_conn, default_cron_query):
                 "gold_oz_conversion": clean_and_serialize(doc.get("goldOzConversion"), 'numeric') or 31.1035,
                 "amount_decimal": doc.get("amountDecimal") if doc.get("amountDecimal") is not None else 2,
                 "metal_decimal": doc.get("metalDecimal") if doc.get("metalDecimal") is not None else 3,
+                # Root modules licensed for the branch (Branch Configuration -> Root Modules).
+                "enabled_root_modules": json.dumps([to_str_id(x) for x in (doc.get("enabledRootModules") or [])]),
                 "sync_at": datetime.now(timezone.utc),
             }
             all_rows.append(row_data)
