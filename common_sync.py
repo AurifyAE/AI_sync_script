@@ -1137,6 +1137,17 @@ def sync_collection(
                     if col in pg_columns_schema:
                         row_data[col] = clean_and_serialize(val, pg_columns_schema[col])
 
+            # bug-2188: Metal Stock Ledger pure weight uses netWeight x purity when
+            # jewellery.applied and jewellery.pureBasis == 'netWeight', else gross x purity.
+            # netWeight / stoneWeight are auto-mapped below; jewellery is nested.
+            if pg_table_name == "inventory_logs":
+                jewellery = doc.get("jewellery") if isinstance(doc.get("jewellery"), dict) else {}
+                for pg_col, m_key in (("jewellery_applied", "applied"),
+                                      ("jewellery_pure_basis", "pureBasis")):
+                    if pg_col in pg_columns_schema:
+                        row_data[pg_col] = clean_and_serialize(
+                            jewellery.get(m_key), pg_columns_schema[pg_col])
+
             # 2. GENERAL FIELD MAPPING LOOP
             for key, value in doc.items():
                 if key == "_id":
@@ -2025,18 +2036,20 @@ def sync_metal_transaction_items(mongo_db, pg_conn, default_cron_query, initial_
                 ]
             }
 
+        numeric_limits = _get_numeric_limits(pg_cursor, "metal_transaction_items")
         mongo_cursor = mongo_db["metaltransactions"].find(mongo_query)
         all_items = []
         affected_transaction_ids = []
 
-        def numeric_value(value):
-            """Unwrap Mongo amount/rate objects before writing numerics."""
+        def numeric_value(column, value):
+            """Unwrap Mongo amount/rate objects before writing numerics.
+            Limit is the column's own numeric(p,s) size, not a fixed 1e12."""
             if isinstance(value, dict):
                 for key in ("amount", "rate", "value", "percentage", "currentBidValue"):
                     if value.get(key) is not None:
-                        return numeric_value(value[key])
+                        return numeric_value(column, value[key])
                 return 0
-            return clean_and_serialize(value, "numeric")
+            return clean_and_serialize(value, "numeric", numeric_limits.get(column, 1e12))
 
         for tx in mongo_cursor:
             transaction_id = to_str_id(tx.get("_id"))
@@ -2080,33 +2093,33 @@ def sync_metal_transaction_items(mongo_db, pg_conn, default_cron_query, initial_
                     "stock_code": to_str_id(item.get("stockCode") or item.get("stock_code")),
                     "pos_stock_item_id": to_str_id(item.get("posStockItemId")),
                     "stock_description": item.get("description"),
-                    "gross_weight": numeric_value(item.get("grossWeight")),
-                    "pure_weight": numeric_value(item.get("pureWeight")),
-                    "purity": numeric_value(item.get("purity")),
+                    "gross_weight": numeric_value("gross_weight", item.get("grossWeight")),
+                    "pure_weight": numeric_value("pure_weight", item.get("pureWeight")),
+                    "purity": numeric_value("purity", item.get("purity")),
                     "pieces": clean_and_serialize(item.get("pieces"), pg_columns_schema.get("pieces")),
-                    "weight_in_oz": numeric_value(item.get("weightInOz")),
+                    "weight_in_oz": numeric_value("weight_in_oz", item.get("weightInOz")),
                     "currency_code": item.get("currencyCode"),
-                    "currency_rate": numeric_value(item.get("currencyRate")),
-                    "fx_gain": numeric_value(item.get("FXGain")),
-                    "fx_loss": numeric_value(item.get("FXLoss")),
-                    "rate_in_gram": numeric_value(rate_req.get("rateInGram")),
-                    "bid_value": numeric_value(rate_req.get("currentBidValue")),
-                    "base_amount": numeric_value(item_total.get("baseAmount")),
-                    "rate_amount": numeric_value(item_total.get("baseAmount")),
+                    "currency_rate": numeric_value("currency_rate", item.get("currencyRate")),
+                    "fx_gain": numeric_value("fx_gain", item.get("FXGain")),
+                    "fx_loss": numeric_value("fx_loss", item.get("FXLoss")),
+                    "rate_in_gram": numeric_value("rate_in_gram", rate_req.get("rateInGram")),
+                    "bid_value": numeric_value("bid_value", rate_req.get("currentBidValue")),
+                    "base_amount": numeric_value("base_amount", item_total.get("baseAmount")),
+                    "rate_amount": numeric_value("rate_amount", item_total.get("baseAmount")),
                     "making_unit": making_unit.get("unit"),
-                    "making_rate": numeric_value(making_unit.get("makingRate")),
-                    "making_amount": numeric_value(making_unit.get("makingAmount")),
-                    "premium_amount": numeric_value(premium_disc.get("amount")),
-                    "premium_rate": numeric_value(premium_disc.get("rate")),
+                    "making_rate": numeric_value("making_rate", making_unit.get("makingRate")),
+                    "making_amount": numeric_value("making_amount", making_unit.get("makingAmount")),
+                    "premium_amount": numeric_value("premium_amount", premium_disc.get("amount")),
+                    "premium_rate": numeric_value("premium_rate", premium_disc.get("rate")),
                     "premium_type": premium_disc.get("type"),
-                    "vat_percentage": numeric_value(vat_details.get("percentage")),
-                    "vat_amount": numeric_value(vat_details.get("amount")),
-                    "making_charges_total": numeric_value(item_total.get("makingChargesTotal")),
-                    "sub_total": numeric_value(item_total.get("subTotal")),
-                    "item_total_amount": numeric_value(item_total.get("itemTotalAmount")),
+                    "vat_percentage": numeric_value("vat_percentage", vat_details.get("percentage")),
+                    "vat_amount": numeric_value("vat_amount", vat_details.get("amount")),
+                    "making_charges_total": numeric_value("making_charges_total", item_total.get("makingChargesTotal")),
+                    "sub_total": numeric_value("sub_total", item_total.get("subTotal")),
+                    "item_total_amount": numeric_value("item_total_amount", item_total.get("itemTotalAmount")),
                     "item_status": item.get("itemStatus"),
-                    "total_amount": numeric_value(total_sum.get("totalAmount")),
-                    "item_total_vat": numeric_value(total_sum.get("itemTotalVat")),
+                    "total_amount": numeric_value("total_amount", total_sum.get("totalAmount")),
+                    "item_total_vat": numeric_value("item_total_vat", total_sum.get("itemTotalVat")),
                 }
 
                 if not id_is_int:
