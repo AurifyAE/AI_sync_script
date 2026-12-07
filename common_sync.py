@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 
 import sync_monitor
 from delete_reconciliation import VOUCHER_KEY_COLUMNS, reconcile_changed_vouchers
+from compliance_kyc_sync import is_compliance_kyc_table, sync_compliance_kyc_tables
 
 _log_handler = logging.StreamHandler(sys.stdout)
 logging.basicConfig(
@@ -71,7 +72,7 @@ def get_lock_file(name: str) -> str:
 SPECIAL_TABLES = {
     "metal_transaction_items", "role_permissions", "user_branch_roles", 
     "divisions", "branches", "stock_buffers", "accounts", "company_accounts","organizations", "opportunity_stage_history",
-    "stock_adjustments", "stock_adjustment_items"
+    "stock_adjustments", "stock_adjustment_items", "deal_order_items"
     }
 
 # Masters where branchId null means an org-level record; keep branch_id NULL
@@ -1539,6 +1540,97 @@ def sync_deal_orders_custom(mongo_db, pg_conn, default_cron_query, branch_to_org
     finally:
         pg_cursor.close()
 
+def sync_deal_order_items(mongo_db, pg_conn, default_cron_query):
+    """Mongo dealorders.stockItems -> deal_order_items."""
+    pg_cursor = pg_conn.cursor()
+    try:
+        schema = _get_columns_schema(pg_cursor, "deal_order_items")
+        if not schema:
+            logger.info("  [deal_order_items] Table not found, skipped.")
+            return
+        limits = _get_numeric_limits(pg_cursor, "deal_order_items")
+
+        # Orders with no items yet (empty table, missed runs) are fetched again
+        pg_cursor.execute('''
+            SELECT o.id FROM deal_orders o
+            WHERE NOT EXISTS (SELECT 1 FROM deal_order_items i WHERE i.order_id = o.id)
+        ''')
+        missing = [ObjectId(r[0]) for r in pg_cursor.fetchall() if ObjectId.is_valid(r[0])]
+        if INITIAL_RUN:
+            mongo_query = {}
+        elif missing:
+            mongo_query = {"$or": [default_cron_query, {"_id": {"$in": missing}}]}
+        else:
+            mongo_query = default_cron_query
+
+        order_ids, rows = [], []
+        sync_time = datetime.now(timezone.utc)
+
+        for doc in mongo_db["dealorders"].find(mongo_query, {"stockItems": 1}):
+            order_id = str(doc["_id"])
+            order_ids.append(order_id)
+
+            for item in doc.get("stockItems") or []:
+                making = item.get("makingUnit") or {}
+                premium = item.get("premiumDiscount") or {}
+                vat = item.get("vat") or {}
+                total = item.get("itemTotal") or {}
+                vat_amount = total.get("vatAmount")
+                if vat_amount is None:
+                    vat_amount = vat.get("amount")
+
+                raw = {
+                    "order_id": order_id,
+                    "stock_code": to_str_id(item.get("stockCode")),
+                    "description": item.get("description"),
+                    "pieces": item.get("pieces"),
+                    "gross_weight": item.get("grossWeight"),
+                    "pure_weight": item.get("pureWeight"),
+                    "purity": item.get("purity"),
+                    "weight_in_oz": item.get("weightInOz"),
+                    "making_unit": making.get("unit"),
+                    "making_rate": making.get("makingRate"),
+                    "making_amount": making.get("makingAmount"),
+                    "premium_type": premium.get("type"),
+                    "premium_amount": premium.get("amount"),
+                    "premium_rate": premium.get("rate"),
+                    "vat_percentage": vat.get("percentage"),
+                    "vat_amount": vat_amount,
+                    "base_amount": total.get("baseAmount"),
+                    "item_total_amount": total.get("itemTotalAmount"),
+                    "item_status": item.get("itemStatus"),
+                    "sync_at": sync_time,
+                }
+                rows.append({
+                    col: clean_and_serialize(val, schema[col], limits.get(col, 1e12))
+                    for col, val in raw.items() if col in schema
+                })
+
+        if not order_ids:
+            logger.info("  [deal_order_items] No new/updated orders in this window.")
+            return
+
+        # id is auto-generated, so replace all items of the changed orders
+        pg_cursor.execute('DELETE FROM "deal_order_items" WHERE order_id = ANY(%s);', (order_ids,))
+
+        if rows:
+            cols = list(rows[0])
+            cols_str = ", ".join(f'"{c}"' for c in cols)
+            execute_values(
+                pg_cursor,
+                f'INSERT INTO "deal_order_items" ({cols_str}) VALUES %s;',
+                [tuple(r[c] for c in cols) for r in rows],
+                page_size=BATCH_SIZE,
+            )
+
+        pg_conn.commit()
+        logger.info(f"  [deal_order_items] Synced {len(rows)} items from {len(order_ids)} orders.")
+    except Exception as e:
+        pg_conn.rollback()
+        logger.error(f"  [deal_order_items] FAILED: {e}")
+    finally:
+        pg_cursor.close()
+
 def sync_stock_buffers_custom(mongo_db, pg_conn, default_cron_query):
     pg_cursor = pg_conn.cursor()
     try:
@@ -2073,6 +2165,12 @@ def sync_metal_transaction_items(mongo_db, pg_conn, default_cron_query, initial_
                 making_unit = item.get("makingUnit", {}) or {}
                 premium_disc = item.get("premiumDiscount", {}) or {}
                 vat_details = item.get("vat", {}) or {}
+                # 0 is a real VAT amount; fall back only when the field is missing
+                item_vat_amount = item_total.get("vatAmount")
+                if item_vat_amount is None:
+                    item_vat_amount = vat_details.get("itemVatAmount")
+                if item_vat_amount is None:
+                    item_vat_amount = vat_details.get("amount")
 
                 row_data = {
                     "source_item_id": source_item_id,
@@ -2113,7 +2211,7 @@ def sync_metal_transaction_items(mongo_db, pg_conn, default_cron_query, initial_
                     "premium_rate": numeric_value("premium_rate", premium_disc.get("rate")),
                     "premium_type": premium_disc.get("type"),
                     "vat_percentage": numeric_value("vat_percentage", vat_details.get("percentage")),
-                    "vat_amount": numeric_value("vat_amount", vat_details.get("amount")),
+                    "vat_amount": numeric_value("vat_amount", item_vat_amount),
                     "making_charges_total": numeric_value("making_charges_total", item_total.get("makingChargesTotal")),
                     "sub_total": numeric_value("sub_total", item_total.get("subTotal")),
                     "item_total_amount": numeric_value("item_total_amount", item_total.get("itemTotalAmount")),
@@ -2588,7 +2686,8 @@ def run_migration(name, mongo_uri, mongo_db_name, pg_host, pg_port, pg_database,
         logger.info("-" * 60)
         logger.info("Syncing standard mapped collections...")
         for table_name in tables_list:
-            if table_name in SPECIAL_TABLES or table_name in NESTED_ARRAY_SYNC_CONFIG:
+            if (table_name in SPECIAL_TABLES or table_name in NESTED_ARRAY_SYNC_CONFIG
+                    or is_compliance_kyc_table(table_name)):
                 continue
             cleaned_pg_name = table_name.lower().replace("_", "")
             if cleaned_pg_name in mongo_collections_map:
@@ -2599,6 +2698,13 @@ def run_migration(name, mongo_uri, mongo_db_name, pg_host, pg_port, pg_database,
                     default_cron_query, branch_to_org, org_to_branch,
                     metal_transaction_lookup=metal_transaction_lookup
                 )
+
+        # Compliance / KYC tables exist only in SAAS (sql/compliance_kyc_tables.sql).
+        if name == "saas":
+            logger.info("-" * 60)
+            logger.info("Syncing compliance / KYC collections (saas only)...")
+            sync_compliance_kyc_tables(mongo_db, pg_conn, tables_list, mongo_collections_map,
+                                       default_cron_query, branch_to_org, org_to_branch)
 
         logger.info("-" * 60)
         logger.info("Running nested-array sync fixes...")
@@ -2612,6 +2718,7 @@ def run_migration(name, mongo_uri, mongo_db_name, pg_host, pg_port, pg_database,
         sync_stock_buffers_custom(mongo_db, pg_conn, default_cron_query)
         sync_deal_strategies_custom(mongo_db, pg_conn, default_cron_query)
         sync_deal_orders_custom(mongo_db, pg_conn, default_cron_query, branch_to_org)
+        sync_deal_order_items(mongo_db, pg_conn, default_cron_query)
         sync_accounts_custom(mongo_db, pg_conn, default_cron_query)
         sync_company_accounts_custom(mongo_db, pg_conn, default_cron_query)
         sync_organizations_custom(mongo_db, pg_conn, default_cron_query)
