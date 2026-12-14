@@ -1840,6 +1840,35 @@ def sync_accounts_custom(mongo_db, pg_conn, default_cron_query):
         pg_cursor.close()
 
 
+# companyaccounts fields copied as stored (PG column -> Mongo key); nested
+# objects / arrays go to jsonb. Columns from sql/crm_tables.sql.
+COMPANY_ACCOUNT_FIELDS = {
+    "idenfo_id": "idenfoId",
+    "lead_id": "leadId",
+    "trade_type": "tradeType",
+    "company_phone2": "companyPhone2",
+    "company_whatsapp": "companyWhatsapp",
+    "website": "website",
+    "dnd_until": "dndUntil",
+    "dnd_days": "dndDays",
+    "address": "address",
+    "countries_of_operation": "countriesOfOperation",
+    "kyc": "kyc",
+    "authorized_signatory": "authorizedSignatory",
+    "party_conversion": "partyConversion",
+    "identity_sync": "identitySync",
+    "is_kyc_verified": "isKycVerified",
+    "kyc_status": "kycStatus",
+    "kyc_synced_at": "kycSyncedAt",
+    "lead_conversion_reason": "leadConversionReason",
+    "lead_converted_at": "leadConvertedAt",
+    "lead_conversion_source": "leadConversionSource",
+    "lead_converted_by": "leadConvertedBy",
+    "salesman_id": "salesmanId",
+    "updated_at": "updatedAt",
+}
+
+
 def sync_company_accounts_custom(mongo_db, pg_conn, default_cron_query):
     pg_cursor = pg_conn.cursor()
     try:
@@ -1913,6 +1942,9 @@ def sync_company_accounts_custom(mongo_db, pg_conn, default_cron_query):
                 "source_id": to_str_id(doc.get("source")),
                 "sync_at": datetime.now(timezone.utc)
             }
+            for pg_col, m_key in COMPANY_ACCOUNT_FIELDS.items():
+                if pg_col in pg_columns_schema:
+                    raw_row[pg_col] = clean_and_serialize(doc.get(m_key), pg_columns_schema[pg_col])
 
             row_data = {k: v for k, v in raw_row.items() if k in pg_columns_schema}
             all_rows.append(row_data)
