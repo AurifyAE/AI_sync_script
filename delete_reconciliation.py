@@ -40,9 +40,11 @@ from pymongo import MongoClient, ReadPreference
 logger = logging.getLogger(__name__)
 ARCHIVE_TABLE = "deleted_records_archive"
 EXTRA_CHILDREN = {
+    "dealorders": [("deal_order_items", "order_id")],
     "metaltransactions": [("metal_transaction_items", "transaction_id")],
     "opportunities": [("opportunity_stage_history", "opportunity_id")],
     "organizationroles": [("role_permissions", "role_id"), ("user_branch_roles", "role_id")],
+    "stockadjustments": [("stock_adjustment_items", "adjustment_id")],
     "usermanagements": [("user_branch_roles", "user_id")],
 }
 
