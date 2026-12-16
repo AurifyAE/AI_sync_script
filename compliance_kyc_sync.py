@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 
 COMPLIANCE_KYC_PREFIXES = ("kyc_", "risk_")
 
+# Filled by their own custom sync in common_sync (no Mongo collection of that name).
+CUSTOM_SYNCED_TABLES = {"risk_settings"}
+
 
 def is_compliance_kyc_table(table_name):
     return table_name.startswith(COMPLIANCE_KYC_PREFIXES)
@@ -32,7 +35,7 @@ def sync_compliance_kyc_tables(mongo_db, pg_conn, tables_list, mongo_collections
     from common_sync import sync_collection
 
     for table_name in tables_list:
-        if not is_compliance_kyc_table(table_name):
+        if not is_compliance_kyc_table(table_name) or table_name in CUSTOM_SYNCED_TABLES:
             continue
         collection_name = mongo_collections_map.get(table_name.lower().replace("_", ""))
         if not collection_name:

@@ -917,6 +917,91 @@ def sync_organizations_custom(mongo_db, pg_conn, default_cron_query):
         pg_cursor.close()
 
 
+def _risk_num(value):
+    try:
+        return None if value in (None, "") else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _risk_settings_row(row_id, org_id, branch_id, branch_mode, risk, doc_updated_at):
+    settings = risk.get("settings") or {}
+    monitoring = settings.get("monitoring") or {}
+    review = settings.get("reviewCycleMonths") or {}
+    bands = settings.get("bands") or {}
+    return {
+        "id": row_id,
+        "organization_id": org_id,
+        "branch_id": branch_id,
+        "branch_mode": branch_mode,
+        "enabled": risk.get("enabled"),
+        "cash_threshold_aed": _risk_num(monitoring.get("cashThresholdAed")),
+        "structuring_window_days": _risk_num(monitoring.get("structuringWindowDays")),
+        "review_months_low": _risk_num(review.get("LOW")),
+        "review_months_medium": _risk_num(review.get("MEDIUM")),
+        "review_months_high": _risk_num(review.get("HIGH")),
+        "band_medium_from": _risk_num(bands.get("mediumFrom")),
+        "band_high_from": _risk_num(bands.get("highFrom")),
+        "require_maker_checker": settings.get("requireMakerChecker"),
+        "settings": json.dumps(settings, default=str),
+        "enforcement": json.dumps(risk.get("enforcement") or [], default=str),
+        "risk_updated_at": risk.get("updatedAt"),
+        "updated_at": doc_updated_at,
+        "sync_at": datetime.now(timezone.utc),
+    }
+
+
+def sync_risk_settings_custom(mongo_db, pg_conn, default_cron_query):
+    """Compliance > Risk Settings screen -> risk_settings.
+
+    The screen has no collection of its own: it saves organizations.risk (one row
+    per organization, id = organization id) and branches.risk (a row only when the
+    branch mode is override / disabled, id = branch id). A NULL value means the
+    setting was never saved and the ERP uses its default. Skipped where the table
+    is not created (UAT).
+    """
+    pg_cursor = pg_conn.cursor()
+    try:
+        pg_cursor.execute("SELECT to_regclass('public.risk_settings');")
+        if pg_cursor.fetchone()[0] is None:
+            return
+        mongo_query = {} if INITIAL_RUN else default_cron_query
+        rows, remove_ids = [], []
+
+        coll_name = "organizations" if "organizations" in mongo_db.list_collection_names() else "organizationmasters"
+        for doc in mongo_db[coll_name].find(mongo_query, {"risk": 1, "updatedAt": 1}):
+            org_id = str(doc["_id"])
+            rows.append(_risk_settings_row(org_id, org_id, None, None,
+                                           doc.get("risk") or {}, doc.get("updatedAt")))
+
+        # A branch row only when the branch does not inherit the organization settings.
+        for doc in mongo_db["branches"].find(mongo_query, {"risk": 1, "organizationId": 1, "updatedAt": 1}):
+            risk = doc.get("risk") or {}
+            branch_id = str(doc["_id"])
+            mode = risk.get("mode") or "inherit"
+            if mode in ("override", "disabled"):
+                rows.append(_risk_settings_row(branch_id, to_str_id(doc.get("organizationId")), branch_id,
+                                               mode, risk, doc.get("updatedAt")))
+            else:
+                remove_ids.append(branch_id)
+
+        if remove_ids:
+            pg_cursor.execute('DELETE FROM "risk_settings" WHERE id = ANY(%s) AND branch_id IS NOT NULL;', (remove_ids,))
+        if rows:
+            columns = list(rows[0].keys())
+            columns_str = ", ".join(f'"{c}"' for c in columns)
+            update_str = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in columns if c != "id")
+            sql = f'INSERT INTO "risk_settings" ({columns_str}) VALUES %s ON CONFLICT (id) DO UPDATE SET {update_str};'
+            execute_values(pg_cursor, sql, [tuple(r[c] for c in columns) for r in rows], page_size=BATCH_SIZE)
+        pg_conn.commit()
+        logger.info(f"  [risk_settings] Synced {len(rows)} rows, removed {len(remove_ids)} inherit branch rows.")
+    except Exception as e:
+        pg_conn.rollback()
+        logger.error(f"  [risk_settings] Custom sync FAILED: {e}")
+    finally:
+        pg_cursor.close()
+
+
 def _add_cheque_line_fields(mongo_db, rows, pg_columns_schema):
     """Copy the PDC voucher stamp and return/bounce/hold dates from the cheque
     line (entries.cash[cash_item_index]) onto cheque_registers rows."""
@@ -2754,6 +2839,7 @@ def run_migration(name, mongo_uri, mongo_db_name, pg_host, pg_port, pg_database,
         sync_accounts_custom(mongo_db, pg_conn, default_cron_query)
         sync_company_accounts_custom(mongo_db, pg_conn, default_cron_query)
         sync_organizations_custom(mongo_db, pg_conn, default_cron_query)
+        sync_risk_settings_custom(mongo_db, pg_conn, default_cron_query)
         sync_stock_adjustments_custom(mongo_db, pg_conn, default_cron_query, branch_to_org, org_to_branch)
         sync_metal_transaction_items(mongo_db, pg_conn, default_cron_query, INITIAL_RUN, f"{name}:")
 

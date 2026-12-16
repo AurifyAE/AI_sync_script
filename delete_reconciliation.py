@@ -153,6 +153,41 @@ def _archive_and_delete(cursor, table, children, missing, sync_name):
     return archived_counts[-1]
 
 
+def plan_table(cursor, table, mongo_collections_map):
+    """Validate one direct mirror; return (collection_name, existing_children).
+
+    Shared by the nightly scan and delete_listener.py so both delete the same
+    parent/child rows under the same dependency checks.
+    """
+    from common_sync import _get_columns_schema, NESTED_ARRAY_SYNC_CONFIG
+
+    derived = set(NESTED_ARRAY_SYNC_CONFIG)
+    derived.update(child for children in EXTRA_CHILDREN.values() for child, _ in children)
+    if table == ARCHIVE_TABLE or table in derived or table.startswith("ai_"):
+        raise ValueError(f"{table}: select a direct Mongo mirror, not a derived table")
+    schema = _get_columns_schema(cursor, table)
+    if schema.get("id") not in ("text", "character varying"):
+        raise ValueError(f"{table}: requires text/varchar Mongo source id")
+    collection_name = _source_collection(table, mongo_collections_map)
+    if not collection_name:
+        raise ValueError(f"{table}: no Mongo source collection")
+    normalized = collection_name.lower().replace("_", "")
+    children = list(EXTRA_CHILDREN.get(normalized, []))
+    children += [(child, config["parent_fk_column"])
+                 for child, config in NESTED_ARRAY_SYNC_CONFIG.items()
+                 if config["mongo_collection"].lower().replace("_", "") == normalized]
+    existing_children = []
+    for child, fk in children:
+        child_schema = _get_columns_schema(cursor, child)
+        if not child_schema:
+            continue
+        if child_schema.get(fk) not in ("text", "character varying"):
+            raise ValueError(f"{child}.{fk}: unsupported parent id type")
+        existing_children.append((child, fk))
+    _check_dependencies(cursor, table, existing_children)
+    return collection_name, existing_children
+
+
 def reconcile_deleted_records(mongo_db, pg_conn, mongo_collections_map,
                               tables_list, log_prefix="", *, dry_run=True, batch_size=500,
                               sync_name="default"):
@@ -161,44 +196,18 @@ def reconcile_deleted_records(mongo_db, pg_conn, mongo_collections_map,
     Pass an idle connection: this function commits/rolls back each batch.
     Earlier committed batches remain committed if a later batch fails.
     """
-    from common_sync import _get_columns_schema, NESTED_ARRAY_SYNC_CONFIG
-
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
     if pg_conn.autocommit:
         raise ValueError("Reconciliation requires autocommit=False")
     if pg_conn.get_transaction_status() != psycopg2.extensions.TRANSACTION_STATUS_IDLE:
         raise ValueError("Reconciliation requires an idle PostgreSQL connection")
-    derived = set(NESTED_ARRAY_SYNC_CONFIG)
-    derived.update(child for children in EXTRA_CHILDREN.values() for child, _ in children)
     plan = []
     # Validate the whole selected scope before any destructive work.
     with pg_conn:
         with pg_conn.cursor() as cursor:
             for table in dict.fromkeys(tables_list):
-                if table == ARCHIVE_TABLE or table in derived or table.startswith("ai_"):
-                    raise ValueError(f"{table}: select a direct Mongo mirror, not a derived table")
-                schema = _get_columns_schema(cursor, table)
-                if schema.get("id") not in ("text", "character varying"):
-                    raise ValueError(f"{table}: requires text/varchar Mongo source id")
-                collection_name = _source_collection(table, mongo_collections_map)
-                if not collection_name:
-                    raise ValueError(f"{table}: no Mongo source collection")
-                normalized = collection_name.lower().replace("_", "")
-                children = list(EXTRA_CHILDREN.get(normalized, []))
-                children += [(child, config["parent_fk_column"])
-                             for child, config in NESTED_ARRAY_SYNC_CONFIG.items()
-                             if config["mongo_collection"].lower().replace("_", "") == normalized]
-                existing_children = []
-                for child, fk in children:
-                    child_schema = _get_columns_schema(cursor, child)
-                    if not child_schema:
-                        continue
-                    if child_schema.get(fk) not in ("text", "character varying"):
-                        raise ValueError(f"{child}.{fk}: unsupported parent id type")
-                    existing_children.append((child, fk))
-                _check_dependencies(cursor, table, existing_children)
-                plan.append((table, collection_name, existing_children))
+                plan.append((table, *plan_table(cursor, table, mongo_collections_map)))
             if plan and not dry_run:
                 _ensure_archive_table(cursor)
 
