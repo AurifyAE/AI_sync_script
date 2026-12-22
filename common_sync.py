@@ -1788,6 +1788,40 @@ def sync_stock_buffers_custom(mongo_db, pg_conn, default_cron_query):
     finally:
         pg_cursor.close()
 
+# Account (party) freeze / confidential / compliance fields, copied as stored
+# (PG column -> Mongo path). Columns from sql/account_compliance_columns.sql.
+# complianceActivity.lastTransactionAt is left out: the ERP job writes it with
+# timestamps: false, so an incremental sync would keep a stale value.
+ACCOUNT_COMPLIANCE_FIELDS = {
+    "frozen_at": "frozenAt",
+    "frozen_by": "frozenBy",
+    "frozen_by_name": "frozenByName",
+    "freeze_reason": "freezeReason",
+    "unfrozen_at": "unfrozenAt",
+    "unfrozen_by": "unfrozenBy",
+    "unfrozen_by_name": "unfrozenByName",
+    "compliance_status": "complianceActivity.status",
+    "compliance_status_changed_at": "complianceActivity.changedAt",
+    "compliance_status_changed_by": "complianceActivity.changedBy",
+    "compliance_status_changed_by_name": "complianceActivity.changedByName",
+    "compliance_status_reason": "complianceActivity.reason",
+    "compliance_transactions": "complianceActivity.transactions",
+    "compliance_transactions_changed_at": "complianceActivity.transactionsChangedAt",
+    "compliance_transactions_changed_by": "complianceActivity.transactionsChangedBy",
+    "compliance_transactions_changed_by_name": "complianceActivity.transactionsChangedByName",
+    "compliance_transactions_reason": "complianceActivity.transactionsReason",
+}
+
+
+def _get_path(doc, path):
+    value = doc
+    for key in path.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
+
+
 def sync_accounts_custom(mongo_db, pg_conn, default_cron_query):
     pg_cursor = pg_conn.cursor()
     try:
@@ -1891,9 +1925,14 @@ def sync_accounts_custom(mongo_db, pg_conn, default_cron_query):
                 "vat_number": vat_num,
                 "trade_license_number": trade_lic,
                 "kyc_status": doc.get("kycStatus"),
+                # Same value as stored; the column's old 'pending' default was never ERP data
+                "kyc_review_status": doc.get("kycStatus"),
                 "is_kyc_verified": doc.get("isKycVerified") is True,
                 "kyc_synced_at": doc.get("kycSyncedAt"),
                 "shareholders": kyc_shareholders,
+                # Freeze / confidential (ERP schema default false)
+                "is_confidential": doc.get("isConfidential") is True,
+                "is_frozen": doc.get("isFrozen") is True,
                 "status": doc.get("status"),
                 "is_active": doc.get("isActive", True), 
                 "is_deleted": doc.get("isDeleted", False),
@@ -1902,6 +1941,8 @@ def sync_accounts_custom(mongo_db, pg_conn, default_cron_query):
                 "favorite": bool(doc.get("favorite")),
                 "sync_at": datetime.now(timezone.utc)
             }
+            for pg_col, m_path in ACCOUNT_COMPLIANCE_FIELDS.items():
+                raw_row[pg_col] = _get_path(doc, m_path)
 
             row_data = {k: clean_and_serialize(v, pg_columns_schema[k]) for k, v in raw_row.items() if k in pg_columns_schema}
             all_rows.append(row_data)
