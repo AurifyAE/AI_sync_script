@@ -1813,6 +1813,17 @@ ACCOUNT_COMPLIANCE_FIELDS = {
 }
 
 
+# Account grouping masters (AES-1388): PG column -> Mongo ObjectId field. Lookup
+# tables regions / nature_of_parties / nature_of_businesses / other_groups are
+# synced by the generic sync_collection. Columns from sql/account_grouping.sql.
+ACCOUNT_GROUPING_FIELDS = {
+    "region_id": "region",
+    "nature_of_party_id": "natureOfParty",
+    "nature_of_business_id": "natureOfBusiness",
+    "other_group_id": "otherGroup",
+}
+
+
 def _get_path(doc, path):
     value = doc
     for key in path.split("."):
@@ -1943,6 +1954,11 @@ def sync_accounts_custom(mongo_db, pg_conn, default_cron_query):
             }
             for pg_col, m_path in ACCOUNT_COMPLIANCE_FIELDS.items():
                 raw_row[pg_col] = _get_path(doc, m_path)
+            # The ERP form may leave "" for a cleared grouping; store NULL then.
+            for pg_col, m_key in ACCOUNT_GROUPING_FIELDS.items():
+                raw_row[pg_col] = to_str_id(doc.get(m_key) or None)
+            # Plain text on demo-saas; an id on other branches. Copied as text either way.
+            raw_row["classification"] = to_str_id(doc.get("classification") or None)
 
             row_data = {k: clean_and_serialize(v, pg_columns_schema[k]) for k, v in raw_row.items() if k in pg_columns_schema}
             all_rows.append(row_data)
