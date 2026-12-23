@@ -447,6 +447,39 @@ NESTED_ARRAY_SYNC_CONFIG = {
             "sell_price": "sellPrice"
         }
     },
+    # Party limits & margins (Credit & Collections page): one row per limitsMargins[] entry.
+    "account_limits": {
+        "mongo_collection": "accounts",
+        "array_path": ["limitsMargins"],
+        "parent_fk_column": "account_id",
+        "conflict_target": "id",
+        # Entries can be removed from a party; drop their old rows.
+        "replace_children": True,
+        "mappings": {
+            "currency_id": "currency",
+            "limit_type": "limitType",
+            "net_amount": "netAmount",
+            "credit_amount": "creditAmount",
+            "metal_amount": "metalAmount",
+            "unfix_gold": "unfixGold",
+            "credit_days_amt": "creditDaysAmt",
+            "credit_days_mtl": "creditDaysMtl",
+            "margin_pct": "Margin"
+        }
+    },
+    # Per-division margin % and credit limit: one row per acDefinition.preciousMetal[] entry.
+    "account_metal_limits": {
+        "mongo_collection": "accounts",
+        "array_path": ["acDefinition", "preciousMetal"],
+        "parent_fk_column": "account_id",
+        "conflict_target": "id",
+        "replace_children": True,
+        "mappings": {
+            "division_id": "division",
+            "margin_pct": "margin",
+            "credit_limit_grams": "creditLimitGrams"
+        }
+    },
     "account_metal_balances": {
         "mongo_collection": "accounts",
         "array_path": ["balances", "preciousMetalBalance"],
