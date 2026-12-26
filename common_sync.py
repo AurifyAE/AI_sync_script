@@ -1218,6 +1218,15 @@ def sync_collection(
                         if col in pg_columns_schema:
                             row_data[col] = val
 
+            # Per-user "hide confidential balances" switch (ERP confidentialAccess, schema default false).
+            if pg_table_name == "user_managements":
+                access = doc.get("confidentialAccess")
+                access = access if isinstance(access, dict) else {}
+                if "hide_confidential_balances" in pg_columns_schema:
+                    row_data["hide_confidential_balances"] = access.get("hideBalances") is True
+                if "confidential_access_updated_at" in pg_columns_schema:
+                    row_data["confidential_access_updated_at"] = clean_and_serialize(access.get("updatedAt"))
+
             # Party / amount / currency shown on the ERP Recurring Transaction list.
             if pg_table_name == "recurring_transactions":
                 summary = doc.get("summary") or {}
