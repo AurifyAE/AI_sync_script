@@ -1,13 +1,14 @@
-"""Compliance / KYC module tables, SAAS only.
+"""Compliance / KYC module tables.
 
-Tables are created by sql/compliance_kyc_tables.sql (run on SAAS Postgres only).
+SAAS has all of them (sql/compliance_kyc_tables.sql, run on SAAS Postgres only);
+UAT has only risk_profiles (ticket-3256).
 Each table has the same name as its Mongo collection and is synced by the
 generic sync_collection (camelCase -> snake_case, nested objects/arrays -> jsonb).
 
 Tables are picked from Postgres by name prefix (every KYC / Risk collection is
 kyc_* or risk_*), so a new table only needs its CREATE TABLE, no code change.
-run_migration calls this only for the "saas" run, and the standard table loop
-skips these tables, so UAT never syncs them even if the tables exist there.
+run_migration calls this for every environment; the standard table loop skips
+these tables. A table that does not exist in an environment is not synced there.
 
 One-time full (initial) sync of only these tables, SAAS:
     python compliance_kyc_sync.py

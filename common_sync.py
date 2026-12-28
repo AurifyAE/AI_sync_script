@@ -75,9 +75,9 @@ SPECIAL_TABLES = {
     "stock_adjustments", "stock_adjustment_items", "deal_order_items"
     }
 
-# Masters where branchId null means an org-level record; keep branch_id NULL
+# Tables where branchId null means an org-level record; keep branch_id NULL
 # instead of filling the org's default branch.
-ORG_LEVEL_TABLES = {"voucher_masters"}
+ORG_LEVEL_TABLES = {"voucher_masters", "risk_profiles"}
 
 
 FIELD_NAME_OVERRIDES = {
@@ -1226,6 +1226,17 @@ def sync_collection(
                     row_data["hide_confidential_balances"] = access.get("hideBalances") is True
                 if "confidential_access_updated_at" in pg_columns_schema:
                     row_data["confidential_access_updated_at"] = clean_and_serialize(access.get("updatedAt"))
+
+            # ticket-3256: manual risk override as plain columns (UAT table shape;
+            # the SAAS table keeps the whole override object as jsonb instead).
+            if pg_table_name == "risk_profiles":
+                override = doc.get("override") if isinstance(doc.get("override"), dict) else {}
+                for pg_col, m_key in (("override_level", "level"),
+                                      ("override_approved", "approved"),
+                                      ("override_expires_at", "expiresAt")):
+                    if pg_col in pg_columns_schema:
+                        row_data[pg_col] = clean_and_serialize(
+                            override.get(m_key), pg_columns_schema[pg_col])
 
             # Party / amount / currency shown on the ERP Recurring Transaction list.
             if pg_table_name == "recurring_transactions":
@@ -2915,12 +2926,12 @@ def run_migration(name, mongo_uri, mongo_db_name, pg_host, pg_port, pg_database,
                     metal_transaction_lookup=metal_transaction_lookup
                 )
 
-        # Compliance / KYC tables exist only in SAAS (sql/compliance_kyc_tables.sql).
-        if name == "saas":
-            logger.info("-" * 60)
-            logger.info("Syncing compliance / KYC collections (saas only)...")
-            sync_compliance_kyc_tables(mongo_db, pg_conn, tables_list, mongo_collections_map,
-                                       default_cron_query, branch_to_org, org_to_branch)
+        # Only the kyc_* / risk_* tables created in this environment are synced:
+        # SAAS has all of them (sql/compliance_kyc_tables.sql), UAT only risk_profiles.
+        logger.info("-" * 60)
+        logger.info("Syncing compliance / KYC collections...")
+        sync_compliance_kyc_tables(mongo_db, pg_conn, tables_list, mongo_collections_map,
+                                   default_cron_query, branch_to_org, org_to_branch)
 
         logger.info("-" * 60)
         logger.info("Running nested-array sync fixes...")
